@@ -108,7 +108,7 @@ app.post('/chat', async (req, res) => {
 
 });
 
-const PORT = 3000;
+const PORT = 3001;
 app.listen(PORT, () => {
   console.log(`\n🚀 HTTP UI server running at http://localhost:${PORT}`);
   console.log(`📦 MCP stdio server ready for Claude Desktop\n`);
