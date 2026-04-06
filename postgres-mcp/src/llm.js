@@ -1,24 +1,26 @@
 import dotenv from "dotenv";
 import OpenAI from "openai";
 import { pool } from "./db.js";
+import { tools, handleTool } from "./tools.js";
+import { log } from "./logger.js";
 
 dotenv.config();
 
-const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
-});
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+const MODEL = process.env.OPENAI_MODEL ?? "gpt-4o-mini";
+const MAX_TOOL_ROUNDS = 8;
 
-/* ---------- GET FULL DB SCHEMA ---------- */
+// ── Fetch live DB schema ───────────────────────────────────────────────────────
 async function getSchemaText() {
   const res = await pool.query(`
     SELECT table_name, column_name, data_type
     FROM information_schema.columns
-    WHERE table_schema='public'
+    WHERE table_schema = 'public'
     ORDER BY table_name, ordinal_position
   `);
 
   const map = {};
-  res.rows.forEach(r => {
+  res.rows.forEach((r) => {
     if (!map[r.table_name]) map[r.table_name] = [];
     map[r.table_name].push(`${r.column_name} (${r.data_type})`);
   });
@@ -28,93 +30,117 @@ async function getSchemaText() {
     .join("\n");
 }
 
-/* ---------- STEP 1: THINK + GENERATE SQL ---------- */
-export async function generateSQL(history) {
+// ── System prompt ─────────────────────────────────────────────────────────────
+async function buildSystemPrompt() {
+  log.info("Fetching DB schema for system prompt...");
   const schema = await getSchemaText();
+  log.info(`Schema loaded — ${schema.split("\n").length} table(s) found`);
 
-  const conversation = history
-    .map(m => `${m.role}: ${m.content}`)
-    .join("\n");
-
-  const prompt = `
-You are an autonomous senior BI data analyst.
+  return `You are an expert medical data assistant connected to a PostgreSQL database and a Patient REST API.
 
 DATABASE SCHEMA:
 ${schema}
 
-CONVERSATION:
-${conversation}
+CAPABILITIES:
+- Use query_database for any read / analytics request. Always alias tables; prefix columns with aliases when joining. Add LIMIT 200 unless aggregating.
+- Use list_tables / describe_table to explore schema before querying when unsure.
+- Use create_patient, update_patient, delete_patient to manage patient records via the API.
 
-TASK:
-- Understand latest user intent
-- Decide required tables
-- When joining tables ALWAYS use aliases
-- ALWAYS prefix columns with alias
-- Generate VALID PostgreSQL SELECT query
-- Add LIMIT 200 unless aggregation
-
-Return ONLY raw SQL.
-No markdown.
-If unclear return: ERROR: reason
-`;
-
-  const resp = await openai.responses.create({
-    model: "gpt-4.1-mini",
-    input: prompt,
-    temperature: 0,
-  });
-
-  let sql = resp.output_text.trim();
-
-  sql = sql.replace(/```sql/gi, "")
-           .replace(/```/g, "")
-           .trim();
-
-  return sql;
+RULES:
+- Always inspect tool results before replying. If a query returns an error, fix the SQL and retry (up to ${MAX_TOOL_ROUNDS} rounds).
+- Reply in clear, concise business language. When returning tabular data, summarise key insights.
+- Never fabricate data. If a tool returns no rows, say so.`;
 }
 
-/* ---------- STEP 2: INTERPRET RESULT ---------- */
-export async function interpretResult(history, userQuestion, sql, result) {
+// ── Agentic loop ──────────────────────────────────────────────────────────────
+export async function runAgentTurn(history) {
+  log.divider();
+  log.info(`Starting agent turn  (history length: ${history.length} messages)`);
 
-  const conversation = history
-    .map(m => `${m.role}: ${m.content}`)
-    .join("\n");
+  const systemPrompt = await buildSystemPrompt();
 
-  const prompt = `
-You are a senior business analyst AI.
+  const messages = [{ role: "system", content: systemPrompt }, ...history];
 
-Conversation:
-${conversation}
+  const toolCallLog = [];
+  let rounds = 0;
 
-User latest question:
-${userQuestion}
+  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+    rounds = round + 1;
+    log.agentRound(round, MAX_TOOL_ROUNDS);
+    log.llm(MODEL, tools.length);
 
-SQL executed:
-${sql}
+    const response = await openai.chat.completions.create({
+      model: MODEL,
+      messages,
+      tools,
+      tool_choice: "auto",
+      temperature: 0,
+    });
 
-Query result:
-${JSON.stringify(result.rows)}
+    const choice = response.choices[0];
+    const assistantMsg = choice.message;
+    const hasToolCalls = !!assistantMsg.tool_calls?.length;
 
-Explain insights in simple natural language.
-Be concise and professional.
-`;
+    log.llmResult(choice.finish_reason, hasToolCalls);
 
-  const resp = await openai.responses.create({
-    model: "gpt-4.1-mini",
-    input: prompt,
-    temperature: 0.3,
-  });
+    // Log token usage if available
+    if (response.usage) {
+      log.info(
+        `Tokens — prompt: ${response.usage.prompt_tokens}  completion: ${response.usage.completion_tokens}  total: ${response.usage.total_tokens}`,
+      );
+    }
 
-  return resp.output_text;
-}
+    messages.push(assistantMsg);
 
-/* ---------- EXECUTE ---------- */
-export async function runSQL(sql) {
-  const res = await pool.query(sql);
+    // ── No tool call → final answer ───────────────────────────────────────────
+    if (choice.finish_reason === "stop" || !hasToolCalls) {
+      const reply = assistantMsg.content ?? "";
+      log.agentFinish(reply, rounds);
+      log.divider();
+      return { reply, toolCalls: toolCallLog, rawMessages: messages };
+    }
 
+    // ── Execute all tool calls in parallel ────────────────────────────────────
+    log.info(
+      `Executing ${assistantMsg.tool_calls.length} tool call(s) in parallel...`,
+    );
+
+    const toolResults = await Promise.all(
+      assistantMsg.tool_calls.map(async (tc) => {
+        let args;
+        try {
+          args = JSON.parse(tc.function.arguments);
+        } catch {
+          log.warn(
+            `Failed to parse args for ${tc.function.name}: ${tc.function.arguments}`,
+          );
+          args = {};
+        }
+
+        log.toolCall(tc.function.name, args);
+        const result = await handleTool(tc.function.name, args);
+        toolCallLog.push({ name: tc.function.name, args, result });
+
+        return {
+          role: "tool",
+          tool_call_id: tc.id,
+          content: JSON.stringify(result),
+        };
+      }),
+    );
+
+    messages.push(...toolResults);
+  }
+
+  // Safety fallback
+  log.warn(
+    `Agent hit MAX_TOOL_ROUNDS (${MAX_TOOL_ROUNDS}) without a final answer`,
+  );
+  log.divider();
   return {
-    rows: res.rows,
-    fields: res.fields.map(f => f.name),
-    rowCount: res.rowCount,
+    reply:
+      "I reached the maximum number of steps trying to answer your question. Please try rephrasing or breaking it into smaller parts.",
+    toolCalls: toolCallLog,
+    rawMessages: messages,
   };
 }
